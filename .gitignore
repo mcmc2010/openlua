@@ -1,0 +1,15 @@
+# macOS
+.DS_Store
+
+# Build output
+/bin/
+*.test
+
+# Vendored reference archives (the extracted sources are kept for reading)
+/docs/lua-5.5.0.tar.gz
+
+# C reference build artifacts (docs/lua-5.5.0)
+/docs/lua-5.5.0/src/*.o
+/docs/lua-5.5.0/src/*.a
+/docs/lua-5.5.0/src/lua
+/docs/lua-5.5.0/src/luac
