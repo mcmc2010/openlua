@@ -1,7 +1,7 @@
 # OpenLua — Go port of Lua 5.5.0
 
-Goal: a Lua 5.5.0-compatible interpreter written in Go, kept in `src/` and
-built as `bin/lua`.  The C implementation in `docs/lua-5.5.0/` is the oracle:
+Goal: a Lua 5.5.0-compatible interpreter written in Go, kept in `lua/` and
+built as `bin/lua` from `cmd/lua`.  The C implementation in `docs/lua-5.5.0/` is the oracle:
 every semantic decision is checked against `bin/lua-c-5.5.0`.
 
 ## Acceptance
@@ -29,15 +29,17 @@ every semantic decision is checked against `bin/lua-c-5.5.0`.
 
 ## Layout
 ```
-src/
+lua/                              core interpreter
   token.go lexer.go number.go     lexing
   ast.go parser.go                syntax and parse-time checks
   value.go table.go env.go        runtime values, environments
   state.go eval.go exec.go        tree-walking evaluator and call frames
   gcmark.go                       mark-sweep, weak tables, finalizers
-  lib_*.go                        standard library
+  lib_*.go                        built-in standard library
   pattern.go pack.go              string library helpers
-  main.go                         CLI and REPL
+extensions/lua_io/                io extension (blank-imported by cmd/lua)
+cmd/lua/main.go                   backend CLI and REPL
+cmd/libopenlua/capi.go            Unity/native C ABI (core only, no io)
 ```
 
 ## Status
@@ -67,11 +69,39 @@ src/
       whole live heap; incremental/generational collection is future work
 - [ ] `string.dump` is an in-process format, not portable between processes or
       compatible with PUC-Lua bytecode
-- [ ] `io.popen`, `io.tmpfile`, `os.execute` and a few other platform-specific
-      library functions are not implemented
+- [x] `io.popen`, `io.tmpfile`, `os.execute` (through the system shell),
+      `os.clock` (process CPU time) and Lua-style number scanning in
+      `io.read("n")` are implemented; remaining platform-specific library
+      functions can be added as needed
 - [ ] `collectgarbage("count")` reports 16KB-granularity approximations of Go
       heap usage, so memory numbers differ from the C implementation
 - [ ] full `io`/`os` surface and varinfo-rich error messages everywhere
+
+Round-14 (embedding): split the interpreter into the `lua` core package, the
+`cmd/lua` backend CLI, the `cmd/libopenlua` cgo C ABI, and the separate
+`extensions/lua_io` extension. The CLI blank-imports `lua_io`; the Unity/native
+frontend does not, so its Lua `io` table is absent. Added an optional cgo C ABI
+(`cmd/libopenlua/capi.go`, build tag `openlua_capi`) with
+`OpenLua_NewState/CloseState/DoString/GetOutput/Free` and global get/set
+helpers; embedded states capture `print`/`io.write`, disable `os.exit`, and
+close suspended coroutines on `OpenLua_CloseState`. Added
+`scripts/build_unity.sh` (macOS universal dylib + Android arm64 `.so` + iOS
+XCFramework) and `scripts/build_unity.ps1` (Windows x86_64 DLL), plus a C#
+`LuaState` wrapper and sample under `unity/`. The normal CLI build remains
+cgo-free; iOS builds stub out `os/exec` so `io.popen`/`os.execute` do not link
+process-spawning code.
+
+Round-13 (standard-library compatibility): `os.clock` reports process CPU time
+(`getrusage`) instead of wall time; `io.popen`/`io.tmpfile`/`os.execute` are
+implemented (POSIX shell, with `exit`/`signal`/code results); `io.read("n")`
+ports C's `read_number` scanner (longest numeral prefix, hex/exponent support,
+200-byte limit, decimal-comma locale); `io.read` follows `g_read` failure and
+`errno` semantics; `io.open` parses all `[rwa]%+?b*` modes; `f:seek()` defaults
+to `"cur"`; `io.lines`/`f:lines` accept read formats and close generated files;
+`io.input`/`io.output` accept filenames and default-file handles; `os.date`
+validates conversion specifiers and implements the full C-locale directive set;
+`os.time` validates/normalizes its table. Added unit tests for the number
+scanner and date formatter; all 22 official suites still pass.
 
 Round-12 (debug library completion): `db.lua` now passes. Expression-level
 line events are emitted for multi-line binary expressions (operand line,
@@ -112,7 +142,7 @@ Return lists allow the C limit of 254 values and report
 `collectgarbage` gets a fast path when no weak tables/finalizers exist, and
 per-frame live environments are marked as GC roots.
 
-Round-9 additions: a logical Lua reachability marker (`src/gcmark.go`) that
+Round-9 additions: a logical Lua reachability marker (`lua/gcmark.go`) that
 follows only strong edges, handles weak-key ephemerons to a fixed point and
 weak values, and is used by `collectgarbage` to decide weak-key liveness;
 per-frame live environments are recorded so markers can see locals of every
@@ -181,7 +211,7 @@ limits, `require` file searcher, `debug.getinfo/getupvalue`.
 
 Build:
 ```
-GOCACHE=/tmp/gocache-dsh go build -o bin/lua ./src
-GOCACHE=/tmp/gocache-dsh go test ./src/
+GOCACHE=/tmp/gocache-dsh go build -o bin/lua ./cmd/lua
+GOCACHE=/tmp/gocache-dsh go test ./...
 bash run_all.sh
 ```

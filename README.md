@@ -62,7 +62,7 @@ stdout、stderr 和退出码。
 - **标准库**
   - base、string（pattern、`format`、`pack`/`unpack`）
   - table（`sort`、`move`、`pack`、`unpack`、`create`）
-  - math、os、io（常用文件操作）、utf8（含 strict/lax）
+  - math、os、utf8（含 strict/lax）；`io`（含 `popen`/`tmpfile` 与 Lua 数字读取）由 `extensions/lua_io` 提供
   - coroutine、package/`require`
   - debug：`getinfo`、`getlocal`/`setlocal`、upvalue、hook（line/call/return/count/
     tail call）、`traceback`（截断与协程回溯）、`getregistry`、strip 后的调试信息
@@ -81,7 +81,7 @@ git clone https://github.com/mcmc2010/openlua.git
 cd openlua
 
 # 构建
-go build -o bin/lua ./src/
+go build -o bin/lua ./cmd/lua/
 
 # 运行
 ./bin/lua -e 'print("hello, lua 5.5")'
@@ -92,15 +92,40 @@ go build -o bin/lua ./src/
 
 `bin/lua` 使用 Go 标准库，无 cgo、无外部依赖。
 
+### 嵌入 Unity / 原生应用
+
+仓库提供一个可选的 C ABI 嵌入层（`cmd/libopenlua/capi.go`，只在
+`-tags openlua_capi` 下编译，CLI 仍保持无 cgo）。前端库只链接核心，**不包含
+`io`**；后端 CLI 通过 `cmd/lua/main.go` 里的 blank import 自动加载
+`extensions/lua_io`。
+
+```bash
+# macOS Editor + Android arm64 + iOS
+ANDROID_NDK_HOME=/path/to/ndk ./scripts/build_unity.sh
+```
+
+Windows x86_64 在 Windows 上用 PowerShell 构建：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build_unity.ps1
+```
+
+产物会写到仓库内的 `unity/Assets/OpenLua/Plugins`（macOS、Android arm64、
+iOS XCFramework）；然后把 `unity/Assets/OpenLua` 整个目录拷贝到你的 Unity 工程
+`Assets` 下。C# 侧通过
+`DllImport("openlua")` 调用。示例与说明见 [`unity/README.md`](unity/README.md)，
+C ABI 列表见 [`scripts/README.md`](scripts/README.md)。
+
 ## 测试
 
 ### 单元测试
 
 ```bash
-go test ./src/
+go test ./...
 ```
 
-覆盖词法分析、数字解析、语法/作用域检查等。
+覆盖词法分析、数字解析、语法/作用域检查，以及 `io.read("n")` 的数字扫描和
+`os.date` 的格式校验。
 
 ### 项目自带用例
 
@@ -210,16 +235,17 @@ diff -u c.out go.out
 
 ```
 .
-├── src/                    解释器与标准库
+├── lua/                    核心解释器与内置标准库
 │   ├── token.go lexer.go number.go
 │   ├── ast.go parser.go
 │   ├── value.go table.go env.go state.go
 │   ├── eval.go exec.go
 │   ├── gcmark.go errors.go
 │   ├── pattern.go pack.go
-│   ├── lib_*.go            各标准库
-│   ├── main.go             CLI / REPL
-│   └── *_test.go
+│   └── lib_*.go            内置库（base/string/table/math/os/...）
+├── extensions/lua_io/      独立 io 扩展（后端 CLI 自动加载）
+├── cmd/lua/main.go         后端 CLI / REPL
+├── cmd/libopenlua/capi.go  Unity/原生 C ABI（不加载 io）
 ├── tests/                  项目自带 Lua 用例
 ├── run_all.sh              用例运行与评分脚本
 ├── docs/lua-5.5.0/         C 参考实现（仅用于对照）
@@ -235,14 +261,14 @@ diff -u c.out go.out
 | --- | --- |
 | 官方 Lua 5.5 套件 | ✅ 22/22 |
 | 项目自带 `tests/` | ✅ 10/10 |
-| `go test ./src/` | ✅ |
+| `go test ./...` | ✅ |
 | `attrib` / `files` / `main` / `big` | C 参考实现在当前环境下也会失败，未计入 22 项 |
 | `heavy` | 性能未达标（超时） |
 | `gc.lua` | ✅ 正确，但约 50 秒，偏慢 |
 | `string.dump` | ⚠️ OpenLua 私有格式，不可跨进程/跨实现 |
 | `collectgarbage("count")` | ⚠️ 以 16KB 粒度近似 Go 堆，数值与 C 不同 |
 | `table.create` | ⚠️ 为通过内存断言做了额外预分配 |
-| `io` / `os` | ⚠️ 覆盖常用与测试所需接口；`io.popen`、`io.tmpfile`、`os.execute` 等未实现 |
+| `io` / `os` | ⚠️ 覆盖常用与测试所需接口；已实现 `io.popen`、`io.tmpfile`、`os.execute`、`os.clock`（CPU 时间）与 Lua 数字格式的 `io.read("n")`，其余平台相关接口按需补齐 |
 | 性能 | 树遍历解释器，明显慢于 PUC-Lua 的寄存器 VM |
 
 `gc.lua` 慢的原因是每次显式收集都会完整重标存活堆；正确性优先，后续会做增量/分代
@@ -253,7 +279,7 @@ diff -u c.out go.out
 - [ ] GC 增量/分代标记，把 `gc.lua` 从 ~50s 降到可接受范围
 - [ ] `heavy.lua` 性能优化
 - [ ] `string.dump` 的跨进程可加载格式（或明确标注为进程内专用）
-- [ ] 补齐 `io.popen`、`io.tmpfile`、`os.execute` 等平台相关接口
+- [x] 实现 `io.popen`、`io.tmpfile`、`os.execute`、`os.clock`（CPU 时间）及 Lua 数字格式的 `io.read("n")`
 - [ ] 更系统的差分测试与 fuzz（parser / lexer）
 - [ ] 性能基准与 profile 文档
 
@@ -261,7 +287,7 @@ diff -u c.out go.out
 
 欢迎 issue 和 PR。提交前建议：
 
-1. 用 `go test ./src/` 和 `./run_all.sh` 确认没有回归；
+1. 用 `go test ./...` 和 `./run_all.sh` 确认没有回归；
 2. 修语义问题时，尽量附一个最小复现，并说明与 C 参考实现的差异；
 3. 涉及运行时/GC 的改动请说明对弱表、终结器、协程的影响；
 4. 保持代码风格简单直接，优先可读性而不是过早优化。

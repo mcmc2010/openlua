@@ -13,3 +13,15 @@
 /docs/lua-5.5.0/src/*.a
 /docs/lua-5.5.0/src/lua
 /docs/lua-5.5.0/src/luac
+
+# Unity native libraries built by scripts/build_unity.sh / build_unity.ps1
+/unity/Assets/Plugins/**/*.dylib
+/unity/Assets/Plugins/**/*.so
+/unity/Assets/Plugins/**/*.dll
+/unity/Assets/Plugins/**/*.h
+/unity/Assets/OpenLua/Plugins/**/*.dylib
+/unity/Assets/OpenLua/Plugins/**/*.so
+/unity/Assets/OpenLua/Plugins/**/*.dll
+/unity/Assets/OpenLua/Plugins/**/*.h
+/unity/Assets/OpenLua/Plugins/iOS/**/*.a
+/unity/Assets/OpenLua/Plugins/iOS/libopenlua.xcframework/
