@@ -90,14 +90,12 @@ type Table struct {
 	deadKeys []deadKey
 }
 
-var weakTables []*Table
-
-func registerWeakTable(t *Table) {
+func (st *State) registerWeakTable(t *Table) {
 	if t.weakReg {
 		return
 	}
 	t.weakReg = true
-	weakTables = append(weakTables, t)
+	st.weakTables = append(st.weakTables, t)
 }
 
 func NewTable() *Table {
@@ -210,16 +208,16 @@ func (st *State) applyWeakness(t *Table) {
 	}
 	t.weakKeys, t.weakVals = wk, wv
 	if wk || wv {
-		registerWeakTable(t)
+		st.registerWeakTable(t)
 	}
 }
 
-func sweepWeakTables(m *gcMarker, phase int) {
+func (st *State) sweepWeakTables(m *gcMarker, phase int) {
 	if m == nil {
 		return
 	}
-	kept := weakTables[:0]
-	for _, t := range weakTables {
+	kept := st.weakTables[:0]
+	for _, t := range st.weakTables {
 		if phase == 0 {
 			if !m.seen[t] {
 				t.arr = nil
@@ -233,7 +231,7 @@ func sweepWeakTables(m *gcMarker, phase int) {
 		}
 		kept = append(kept, t)
 	}
-	weakTables = kept
+	st.weakTables = kept
 }
 
 // sweepWeakValues removes entries whose weak values are not marked. Run before

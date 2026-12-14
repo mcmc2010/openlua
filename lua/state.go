@@ -83,6 +83,7 @@ type State struct {
 	pendingTail     bool
 	pendingTransfer []Value
 	registry        *Table
+	weakTables      []*Table
 
 	// Embedding support (Unity / native hosts).  These fields are harmless
 	// for the CLI build; the C API only exists under the openlua_capi tag.
@@ -111,7 +112,7 @@ func NewState() *State {
 	hkMeta.RawSet("__mode", "k")
 	hookKey.meta = hkMeta
 	hookKey.weakKeys = true
-	registerWeakTable(hookKey)
+	st.registerWeakTable(hookKey)
 	st.registry.RawSet("_HOOKKEY", hookKey)
 	return st
 }
@@ -706,7 +707,7 @@ func (st *State) collectNow() {
 	st.collecting = true
 	defer func() { st.collecting = false }()
 	m := st.markRoots()
-	sweepWeakTables(m, 0)
+	st.sweepWeakTables(m, 0)
 	if len(st.finalizerList) > 0 {
 		remaining := st.finalizerList[:0]
 		for _, obj := range st.finalizerList {
@@ -727,7 +728,7 @@ func (st *State) collectNow() {
 		}
 		st.finalizerList = remaining
 	}
-	sweepWeakTables(m, 1)
+	st.sweepWeakTables(m, 1)
 	st.lastAuto = atomic.LoadUint64(&luaAllocCount)
 	st.lastAutoStmt = st.stmtTicks
 	runtime.GC()
@@ -737,7 +738,7 @@ func (st *State) pollFinalizers() {
 	if st.collecting || st.gcStopped {
 		return
 	}
-	if len(st.finalizerList) == 0 && len(weakTables) == 0 {
+	if len(st.finalizerList) == 0 && len(st.weakTables) == 0 {
 		return
 	}
 	ad := atomic.LoadUint64(&luaAllocCount) - st.lastAuto
@@ -749,7 +750,7 @@ func (st *State) pollFinalizers() {
 }
 
 func (st *State) runPendingFinalizers() {
-	if len(st.finalizerList) == 0 && len(weakTables) == 0 {
+	if len(st.finalizerList) == 0 && len(st.weakTables) == 0 {
 		runtime.GC()
 		return
 	}
