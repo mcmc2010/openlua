@@ -45,7 +45,7 @@ func OpenLua_CloseState(h C.uintptr_t) {
 		return
 	}
 	box.mu.Lock()
-	box.st.CloseCoroutines()
+	box.st.Close()
 	box.mu.Unlock()
 	func() {
 		defer func() { _ = recover() }()

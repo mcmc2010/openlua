@@ -12,32 +12,23 @@ local server = WebApp.Create();
 local server_https = WebApp.Create();
 
 -- 全部Handlers
-WebApp.AddHandler("GET", "/hello", function(req, res)
-    res:Write("Hello World!");
-end);
+WebApp.AddHandler("GET", "/hello", "example/handlers/hello.lua");
 
 -- 设置www服务监听端口，默认是绑定0.0.0.0或者IPv6的::
 -- 默认不开启IPv6监听，如果需要开启IPv6监听，需要在Listen方法中传入参数IPv6:true
 -- 只有server中才会有
-server:Get("/hello", function(req, res)
-    res:Write("Hello World!");
-end);
-server:Post("/status", function(req, res)
-    res:Write("Hello World!");
-end);
+server:Get("/hello", "example/handlers/hello.lua");
+
 server:Listen(8080, function(err) 
     print("HTTP Server is running on port 8080");
 end);
 
-server_https:Get("/hello", function(req, res)
-    res:Write("Hello World!");
-end);
-server_https:Post("/status", function(req, res)
-    res:Write("Hello World!");
-end);
-server_https:All("/ping", function(req, res)
-    res:Write("Hello World!");
-end);
+server_https:Get("/hello", "example/handlers/hello.lua");
+server_https:All("/status", "example/handlers/status.lua", {
+    -- 特殊需要，比如后台管理API
+    WithUserStateManager = true,
+});
+server_https:All("/ping", "example/handlers/ping.lua");
 server_https:SetCertFiles("certs/www.crt", "certs/www.key");
 server_https:Listen({ Port = 8443, IPv6 = true }, function(err) 
     print("HTTPS Server is running on port 8443");

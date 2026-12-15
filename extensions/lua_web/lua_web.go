@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"openlua/lua"
 )
@@ -23,13 +24,17 @@ type routeKey struct {
 	path   string
 }
 
+type handlerSpec struct {
+	file     string
+	funcName string
+	withUSM  bool
+}
+
 type webApp struct {
 	st            *lua.State
-	routes        map[routeKey]lua.Value
-	routesTbl     *lua.Table
+	routes        map[routeKey]handlerSpec
 	serverMeta    *lua.Table
-	requestMeta   *lua.Table
-	responseMeta  *lua.Table
+	users         *UserStateManager
 	running       bool
 	rootPath      string
 	serverPath    string
@@ -37,8 +42,7 @@ type webApp struct {
 }
 
 type webServer struct {
-	routes         map[routeKey]lua.Value
-	routesTbl      *lua.Table
+	routes         map[routeKey]handlerSpec
 	certFile       string
 	keyFile        string
 	cert           *tls.Certificate
@@ -82,9 +86,7 @@ func Open(st *lua.State) {
 	tbl.RawSet("SetRootPath", &lua.GoFunction{Name: "SetRootPath", Fn: app.setRootPath})
 	tbl.RawSet("GetServerPath", &lua.GoFunction{Name: "GetServerPath", Fn: app.getServerPath})
 	tbl.RawSet("SetServerPath", &lua.GoFunction{Name: "SetServerPath", Fn: app.setServerPath})
-	// Kept reachable from the WebApp table so the custom GC marker sees
-	// handler closures registered globally.
-	tbl.RawSet("__routes", app.routesTbl)
+	tbl.RawSet("Null", jsonNull)
 
 	st.Globals().RawSet("WebApp", tbl)
 	if pkg, ok := st.Globals().RawGet("package").(*lua.Table); ok {
@@ -101,17 +103,13 @@ func newWebApp(st *lua.State) *webApp {
 	}
 	app := &webApp{
 		st:         st,
-		routes:     make(map[routeKey]lua.Value),
-		routesTbl:  lua.NewTable(),
+		routes:     make(map[routeKey]handlerSpec),
 		rootPath:   root,
 		serverPath: root,
 	}
+	app.users = newUserStateManager(app)
 	app.serverMeta = lua.NewTable()
 	app.serverMeta.RawSet("__name", "WebApp.Server")
-	app.requestMeta = lua.NewTable()
-	app.requestMeta.RawSet("__name", "WebApp.Request")
-	app.responseMeta = lua.NewTable()
-	app.responseMeta.RawSet("__name", "WebApp.Response")
 
 	serverMethods := lua.NewTable()
 	serverMethods.RawSet("Get", &lua.GoFunction{Name: "Get", Fn: func(st *lua.State, args []lua.Value) []lua.Value {
@@ -128,6 +126,10 @@ func newWebApp(st *lua.State) *webApp {
 	serverMethods.RawSet("Close", &lua.GoFunction{Name: "Close", Fn: app.closeServer})
 	app.serverMeta.RawSet("__index", serverMethods)
 
+	return app
+}
+
+func newRequestMeta() *lua.Table {
 	requestMethods := lua.NewTable()
 	requestMethods.RawSet("Method", &lua.GoFunction{Name: "Method", Fn: requestMethod})
 	requestMethods.RawSet("Path", &lua.GoFunction{Name: "Path", Fn: requestPath})
@@ -135,15 +137,26 @@ func newWebApp(st *lua.State) *webApp {
 	requestMethods.RawSet("Header", &lua.GoFunction{Name: "Header", Fn: requestHeader})
 	requestMethods.RawSet("Body", &lua.GoFunction{Name: "Body", Fn: requestBody})
 	requestMethods.RawSet("IP", &lua.GoFunction{Name: "IP", Fn: requestIP})
-	app.requestMeta.RawSet("__index", requestMethods)
+	requestMethods.RawSet("RemoteAddress", &lua.GoFunction{Name: "RemoteAddress", Fn: requestRemoteAddress})
+	requestMethods.RawSet("RemoteAddresses", &lua.GoFunction{Name: "RemoteAddresses", Fn: requestRemoteAddresses})
+	meta := lua.NewTable()
+	meta.RawSet("__name", "WebApp.Request")
+	meta.RawSet("__index", requestMethods)
+	return meta
+}
 
+func newResponseMeta() *lua.Table {
 	responseMethods := lua.NewTable()
 	responseMethods.RawSet("Write", &lua.GoFunction{Name: "Write", Fn: responseWrite})
+	responseMethods.RawSet("Json", &lua.GoFunction{Name: "Json", Fn: responseJson})
+	responseMethods.RawSet("JsonString", &lua.GoFunction{Name: "JsonString", Fn: responseJsonString})
+	responseMethods.RawSet("Code", &lua.GoFunction{Name: "Code", Fn: responseCode})
 	responseMethods.RawSet("Status", &lua.GoFunction{Name: "Status", Fn: responseStatus})
 	responseMethods.RawSet("Header", &lua.GoFunction{Name: "Header", Fn: responseHeader})
-	app.responseMeta.RawSet("__index", responseMethods)
-
-	return app
+	meta := lua.NewTable()
+	meta.RawSet("__name", "WebApp.Response")
+	meta.RawSet("__index", responseMethods)
+	return meta
 }
 
 func (app *webApp) getRootPath(st *lua.State, args []lua.Value) []lua.Value {
@@ -199,13 +212,11 @@ func serverFrom(st *lua.State, v lua.Value) *webServer {
 
 func (app *webApp) create(st *lua.State, args []lua.Value) []lua.Value {
 	srv := &webServer{
-		routes:    make(map[routeKey]lua.Value),
-		routesTbl: lua.NewTable(),
+		routes: make(map[routeKey]handlerSpec),
 	}
 	ud := &lua.Userdata{
-		Data:       srv,
-		Meta:       app.serverMeta,
-		UserValues: []lua.Value{srv.routesTbl},
+		Data: srv,
+		Meta: app.serverMeta,
 	}
 	return []lua.Value{ud}
 }
@@ -213,11 +224,9 @@ func (app *webApp) create(st *lua.State, args []lua.Value) []lua.Value {
 func (app *webApp) addHandler(st *lua.State, args []lua.Value) []lua.Value {
 	method := strings.ToUpper(lua.StringArg(st, args, 0))
 	path := lua.StringArg(st, args, 1)
-	handler := lua.Arg(args, 2)
-	if !lua.IsFunction(handler) {
-		st.RaiseError("bad argument #3 to 'AddHandler' (function expected, got %s)", st.TypeNameOf(handler))
-	}
-	app.addRoute(app.routes, app.routesTbl, st, method, path, handler)
+	spec := parseHandlerSpec(st, lua.Arg(args, 2))
+	spec.withUSM = parseRouteOptions(st, lua.Arg(args, 3))
+	app.addRoute(app.routes, st, method, path, spec)
 	return nil
 }
 
@@ -227,39 +236,85 @@ func (app *webApp) addServerRoute(st *lua.State, args []lua.Value, method string
 		st.RaiseError("cannot add route to a closed server")
 	}
 	path := lua.StringArg(st, args, 1)
-	handler := lua.Arg(args, 2)
-	if !lua.IsFunction(handler) {
-		st.RaiseError("bad argument #2 (function expected, got %s)", st.TypeNameOf(handler))
-	}
-	app.addRoute(srv.routes, srv.routesTbl, st, method, path, handler)
+	spec := parseHandlerSpec(st, lua.Arg(args, 2))
+	spec.withUSM = parseRouteOptions(st, lua.Arg(args, 3))
+	app.addRoute(srv.routes, st, method, path, spec)
 	return nil
 }
 
-func (app *webApp) addRoute(routes map[routeKey]lua.Value, tbl *lua.Table, st *lua.State, method, path string, handler lua.Value) {
+func parseHandlerSpec(st *lua.State, v lua.Value) handlerSpec {
+	switch x := v.(type) {
+	case string:
+		if x == "" {
+			st.RaiseError("handler file path must not be empty")
+		}
+		return handlerSpec{file: x}
+	case *lua.Table:
+		var file string
+		for _, key := range []string{"File", "Path"} {
+			fv := x.RawGet(key)
+			if fv == nil {
+				continue
+			}
+			s, ok := fv.(string)
+			if !ok || s == "" {
+				st.RaiseError("handler table field '%s' must be a non-empty string", key)
+			}
+			file = s
+			break
+		}
+		if file == "" {
+			st.RaiseError("handler table needs a File/Path field")
+		}
+		funcName := ""
+		if fv := x.RawGet("Func"); fv != nil {
+			s, ok := fv.(string)
+			if !ok {
+				st.RaiseError("handler table field 'Func' must be a string")
+			}
+			funcName = s
+		}
+		return handlerSpec{file: file, funcName: funcName}
+	default:
+		st.RaiseError("handler must be a Lua file path string or {File=..., Func=...} table (got %s)", st.TypeNameOf(v))
+		return handlerSpec{}
+	}
+}
+
+func parseRouteOptions(st *lua.State, v lua.Value) bool {
+	if v == nil {
+		return false
+	}
+	tbl, ok := v.(*lua.Table)
+	if !ok {
+		st.RaiseError("route options must be a table (got %s)", st.TypeNameOf(v))
+	}
+	return lua.Truthy(tbl.RawGet("WithUserStateManager"))
+}
+
+func (app *webApp) addRoute(routes map[routeKey]handlerSpec, st *lua.State, method, path string, spec handlerSpec) {
 	switch method {
 	case "GET", "POST":
-		k := routeKey{method: method, path: path}
-		routes[k] = handler
-		tbl.RawSet(method+"\x00"+path, handler)
+		routes[routeKey{method: method, path: path}] = spec
 	case "ALL":
 		// Currently All covers GET and POST.
-		app.addRoute(routes, tbl, st, "GET", path, handler)
-		app.addRoute(routes, tbl, st, "POST", path, handler)
+		app.addRoute(routes, st, "GET", path, spec)
+		app.addRoute(routes, st, "POST", path, spec)
 	default:
 		st.RaiseError("unsupported HTTP method '%s'", method)
 	}
 }
 
-func (app *webApp) lookup(srv *webServer, method, path string) lua.Value {
+func (app *webApp) lookup(srv *webServer, method, path string) (handlerSpec, bool) {
 	if srv != nil {
 		if h, ok := srv.routes[routeKey{method: method, path: path}]; ok {
-			return h
+			return h, true
 		}
 	}
 	if h, ok := app.routes[routeKey{method: method, path: path}]; ok {
-		return h
+		return h, true
 	}
-	return nil
+	return handlerSpec{}, false
 }
 
 func (app *webApp) setCertFiles(st *lua.State, args []lua.Value) []lua.Value {
@@ -410,6 +465,7 @@ func (app *webApp) run(st *lua.State, args []lua.Value) []lua.Value {
 	stopCh := make(chan struct{})
 	errCh := make(chan error, len(servers))
 	var wg sync.WaitGroup
+	var handlers sync.WaitGroup
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, processSignals()...)
@@ -423,7 +479,7 @@ func (app *webApp) run(st *lua.State, args []lua.Value) []lua.Value {
 				select {
 				case jobs <- job:
 				case <-stopCh:
-					http.Error(w, "server stopping", http.StatusServiceUnavailable)
+					app.serveErrorPage(w, http.StatusServiceUnavailable, "server stopping\n")
 					return
 				}
 				select {
@@ -455,6 +511,15 @@ func (app *webApp) run(st *lua.State, args []lua.Value) []lua.Value {
 			}
 		}
 		wg.Wait()
+		done := make(chan struct{})
+		go func() {
+			handlers.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
 	}
 
 	for _, srv := range servers {
@@ -470,8 +535,12 @@ func (app *webApp) run(st *lua.State, args []lua.Value) []lua.Value {
 	for {
 		select {
 		case job := <-jobs:
-			app.handleJob(st, job)
-			close(job.done)
+			handlers.Add(1)
+			go func(job webJob) {
+				defer handlers.Done()
+				app.handleJob(job)
+				close(job.done)
+			}(job)
 		case <-sigCh:
 			stopAll()
 			return []lua.Value{true}
@@ -483,50 +552,57 @@ func (app *webApp) run(st *lua.State, args []lua.Value) []lua.Value {
 	}
 }
 
-func (app *webApp) handleJob(st *lua.State, job webJob) {
+func (app *webApp) serveErrorPage(w http.ResponseWriter, code int, fallback string) {
+	path := filepath.Join(app.serverPath, fmt.Sprintf("%d.html", code))
+	if data, err := os.ReadFile(path); err == nil {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(code)
+		_, _ = w.Write(data)
+		return
+	}
+	http.Error(w, fallback, code)
+}
+
+func (app *webApp) handleJob(job webJob) {
 	defer func() {
 		if r := recover(); r != nil {
 			fmt.Fprintf(os.Stderr, "lua web handler panic: %v\n", r)
-			http.Error(job.w, "Internal Server Error", http.StatusInternalServerError)
+			app.serveErrorPage(job.w, http.StatusInternalServerError, "Internal Server Error\n")
 		}
 	}()
-
-	body, err := io.ReadAll(job.r.Body)
-	if err != nil {
-		http.Error(job.w, "Bad Request", http.StatusBadRequest)
+	spec, ok := app.lookup(job.srv, job.r.Method, job.r.URL.Path)
+	if !ok {
+		app.serveErrorPage(job.w, http.StatusNotFound, "404 page not found\n")
 		return
 	}
-	req := &webRequest{r: job.r, body: body}
-	res := &webResponse{status: http.StatusOK}
-	reqUD := &lua.Userdata{Data: req, Meta: app.requestMeta}
-	resUD := &lua.Userdata{Data: res, Meta: app.responseMeta}
+	app.users.handle(spec, job.w, job.r)
+}
 
-	handler := app.lookup(job.srv, job.r.Method, job.r.URL.Path)
-	if handler == nil {
-		http.NotFound(job.w, job.r)
-		return
-	}
-
-	if _, lerr := st.PCall(handler, []lua.Value{reqUD, resUD}); lerr != nil {
-		fmt.Fprintf(os.Stderr, "lua web handler error: %v\n", lerr)
-		http.Error(job.w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-
+func (app *webApp) writeResponse(w http.ResponseWriter, res *webResponse) {
 	if res.status == 0 {
 		res.status = http.StatusOK
 	}
 	for k, values := range res.headers {
 		for _, v := range values {
-			job.w.Header().Add(k, v)
+			w.Header().Add(k, v)
 		}
 	}
-	if job.w.Header().Get("Content-Type") == "" {
-		job.w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	responseBody := res.body.String()
+	if responseBody == "" && res.status >= 400 && res.status <= 599 && w.Header().Get("Content-Type") == "" {
+		path := filepath.Join(app.serverPath, fmt.Sprintf("%d.html", res.status))
+		if data, err := os.ReadFile(path); err == nil {
+			responseBody = string(data)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+		}
 	}
-	job.w.WriteHeader(res.status)
-	if res.body.Len() > 0 {
-		_, _ = io.WriteString(job.w, res.body.String())
+	if w.Header().Get("Content-Type") == "" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
+	w.WriteHeader(res.status)
+	if responseBody != "" {
+		_, _ = io.WriteString(w, responseBody)
 	}
 }
 
@@ -602,6 +678,59 @@ func requestIP(st *lua.State, args []lua.Value) []lua.Value {
 	return []lua.Value{host}
 }
 
+func requestRemoteAddressesList(req *webRequest) []string {
+	if xff := req.r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if s := strings.TrimSpace(p); s != "" {
+				out = append(out, s)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	host, _, err := net.SplitHostPort(req.r.RemoteAddr)
+	if err != nil {
+		host = req.r.RemoteAddr
+	}
+	if host == "" {
+		return nil
+	}
+	return []string{host}
+}
+
+func requestRemoteAddress(st *lua.State, args []lua.Value) []lua.Value {
+	req := requestFrom(st, lua.Arg(args, 0))
+	addresses := requestRemoteAddressesList(req)
+	if len(addresses) == 0 {
+		return []lua.Value{nil}
+	}
+	idx := 0
+	if v := lua.Arg(args, 1); v != nil {
+		n, ok := lua.NumberToInteger(v)
+		if !ok || n < 0 {
+			st.RaiseError("bad argument #1 to 'RemoteAddress' (non-negative integer expected)")
+		}
+		idx = int(n)
+	}
+	if idx >= len(addresses) {
+		return []lua.Value{nil}
+	}
+	return []lua.Value{addresses[idx]}
+}
+
+func requestRemoteAddresses(st *lua.State, args []lua.Value) []lua.Value {
+	req := requestFrom(st, lua.Arg(args, 0))
+	addresses := requestRemoteAddressesList(req)
+	tbl := lua.NewTable()
+	for i, addr := range addresses {
+		tbl.RawSet(int64(i+1), addr)
+	}
+	return []lua.Value{tbl}
+}
+
 func responseWrite(st *lua.State, args []lua.Value) []lua.Value {
 	res := responseFrom(st, lua.Arg(args, 0))
 	v := lua.Arg(args, 1)
@@ -613,14 +742,25 @@ func responseWrite(st *lua.State, args []lua.Value) []lua.Value {
 	return nil
 }
 
-func responseStatus(st *lua.State, args []lua.Value) []lua.Value {
+func setResponseStatus(st *lua.State, args []lua.Value, fname string) []lua.Value {
 	res := responseFrom(st, lua.Arg(args, 0))
 	code, ok := lua.NumberToInteger(lua.Arg(args, 1))
 	if !ok {
-		st.RaiseError("bad argument #1 to 'Status' (number expected, got %s)", st.TypeNameOf(lua.Arg(args, 1)))
+		st.RaiseError("bad argument #1 to '%s' (number expected, got %s)", fname, st.TypeNameOf(lua.Arg(args, 1)))
+	}
+	if code < 100 || code > 599 {
+		st.RaiseError("bad argument #1 to '%s' (invalid HTTP status code %d)", fname, code)
 	}
 	res.status = int(code)
 	return nil
+}
+
+func responseCode(st *lua.State, args []lua.Value) []lua.Value {
+	return setResponseStatus(st, args, "Code")
+}
+
+func responseStatus(st *lua.State, args []lua.Value) []lua.Value {
+	return setResponseStatus(st, args, "Status")
 }
 
 func responseHeader(st *lua.State, args []lua.Value) []lua.Value {

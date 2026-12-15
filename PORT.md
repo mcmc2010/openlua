@@ -77,6 +77,16 @@ cmd/libopenlua/capi.go            Unity/native C ABI (core only, no io)
       heap usage, so memory numbers differ from the C implementation
 - [ ] full `io`/`os` surface and varinfo-rich error messages everywhere
 
+Round-16 (web user states): split handler code into Lua files registered by
+path/table spec (`{File=..., Func=...}`) and added Go-side `UserStateManager`.
+The Server State holds WebApp/routes/listeners; each HTTP request creates a
+fresh User State via `OpenSafeLibs`, loads/calls the handler, writes the
+response, and `State.Close()` releases it.  Added core `State.Close`,
+`State.OpenSafeLibs`, `State.DoChunk`; updated `example/www.lua` and added
+`example/handlers/*.lua`.  Added concurrent request dispatch, optional
+`{ WithUserStateManager = true }` route option, and UserStateManager stats
+(`Active/Stats/List/Get`) exposed as a Lua userdata on `context.user_state_manager`.
+
 Round-15 (web extension): added `extensions/lua_web` with a process-level
 `WebApp` table (also `require("webapp")`), `Create/AddHandler/Run`, per-server
 `Get/Post/All/Listen/SetCertFiles/Close`, exact path routing with server routes

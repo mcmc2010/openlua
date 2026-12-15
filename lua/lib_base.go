@@ -61,7 +61,7 @@ func (st *State) tostring(v Value) string {
 	return "?"
 }
 
-func (st *State) OpenLibs() {
+func (st *State) openBase() {
 	reg := func(t *Table, name string, fn func(*State, []Value) []Value) {
 		t.RawSet(name, &GoFunction{Name: name, Fn: fn})
 	}
@@ -341,8 +341,12 @@ func (st *State) OpenLibs() {
 	reg(st.globals, "load", baseLoad)
 	reg(st.globals, "loadfile", baseLoadFile)
 	reg(st.globals, "dofile", baseDofile)
+}
 
-	// standard libraries
+// OpenLibs installs the full standard library, including os/debug/package and
+// any registered extensions (io/web).
+func (st *State) OpenLibs() {
+	st.openBase()
 	st.openString()
 	st.openTable()
 	st.openMath()
@@ -352,6 +356,21 @@ func (st *State) OpenLibs() {
 	st.openDebug()
 	st.openPackage()
 	st.openExtensions()
+}
+
+// OpenSafeLibs installs a restricted library set for short-lived user/request
+// States: base, string, table, math, utf8 and coroutine.  Filesystem,
+// process, package/require, debug and collectgarbage controls are omitted.
+func (st *State) OpenSafeLibs() {
+	st.openBase()
+	st.openString()
+	st.openTable()
+	st.openMath()
+	st.openUTF8()
+	st.openCoroutine()
+	for _, name := range []string{"loadfile", "dofile", "collectgarbage"} {
+		st.globals.RawSet(name, nil)
+	}
 }
 
 func baseTonumber(st *State, args []Value) []Value {

@@ -69,14 +69,15 @@ func (st *State) SetDecimalComma(v bool) { st.decComma = v }
 // Traceback returns the current Lua stack traceback.
 func (st *State) Traceback() string { return st.traceback() }
 
-// DoString compiles and runs a chunk.  Lua errors are returned as *LuaError.
-func (st *State) DoString(name string, src []byte) (err error) {
+// DoChunk compiles and runs a chunk, returning its results.  Lua errors are
+// returned as *LuaError.
+func (st *State) DoChunk(name string, src []byte) (res []Value, err error) {
 	if name == "" {
 		name = "=string"
 	}
 	block, perr := Parse(name, src)
 	if perr != nil {
-		return perr
+		return nil, perr
 	}
 	cl := st.newClosure(&FuncProto{
 		Body:       block,
@@ -90,14 +91,20 @@ func (st *State) DoString(name string, src []byte) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if le, ok := r.(*LuaError); ok {
-				err = le
+				res, err = nil, le
 				return
 			}
 			panic(r)
 		}
 	}()
-	st.callClosure(cl, nil)
-	return nil
+	res = st.callClosure(cl, nil)
+	return res, nil
+}
+
+// DoString compiles and runs a chunk.  Lua errors are returned as *LuaError.
+func (st *State) DoString(name string, src []byte) error {
+	_, err := st.DoChunk(name, src)
+	return err
 }
 
 // DoFile is DoString with a @filename chunk name.

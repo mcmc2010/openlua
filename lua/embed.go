@@ -50,6 +50,32 @@ func (st *State) TakeOutput() string {
 	return out
 }
 
+// Close releases references owned by the State.  Hosts should call this when
+// destroying a short-lived/request State; it closes suspended coroutines and
+// clears registries so Go GC can reclaim the State.
+func (st *State) Close() {
+	st.CloseCoroutines()
+	st.corosMu.Lock()
+	st.coros = nil
+	st.corosMu.Unlock()
+	st.weakTables = nil
+	st.finalizerList = nil
+	st.finalizerSet = nil
+	st.dumps = nil
+	st.upvalueIDs = nil
+	st.shortPtrs = nil
+	st.registry = nil
+	st.callStack = nil
+	st.curEnv = nil
+	st.errFrames = nil
+	st.embeddedMu.Lock()
+	st.embeddedOut.Reset()
+	st.embeddedMu.Unlock()
+	st.globals = nil
+	st.stringMeta = nil
+	st.typeMetas = nil
+}
+
 // CloseCoroutines closes suspended coroutines.  Hosts should call this when
 // destroying a state (Unity OnDestroy / OnApplicationQuit).
 func (st *State) CloseCoroutines() {
