@@ -25,3 +25,6 @@
 /unity/Assets/OpenLua/Plugins/**/*.h
 /unity/Assets/OpenLua/Plugins/iOS/**/*.a
 /unity/Assets/OpenLua/Plugins/iOS/libopenlua.xcframework/
+
+# Local TLS certificates
+/certs/

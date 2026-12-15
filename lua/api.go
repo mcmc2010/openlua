@@ -28,6 +28,26 @@ func ParseNumber(s string) (Value, bool) { return parseNumber(s) }
 // Truthy reports Lua truthiness.
 func Truthy(v Value) bool { return truthy(v) }
 
+// IsFunction reports whether v is a Lua function or Go function.
+func IsFunction(v Value) bool { return isFunction(v) }
+
+// Call invokes a Lua/Go function.  Lua errors are propagated as *LuaError.
+func (st *State) Call(fn Value, args []Value) []Value { return st.call(fn, args) }
+
+// PCall invokes a Lua/Go function and converts Lua errors into an error.
+func (st *State) PCall(fn Value, args []Value) (res []Value, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if le, ok := r.(*LuaError); ok {
+				err = le
+				return
+			}
+			panic(r)
+		}
+	}()
+	return st.call(fn, args), nil
+}
+
 // Globals returns the global table of the state.
 func (st *State) Globals() *Table { return st.globals }
 

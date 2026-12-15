@@ -350,8 +350,8 @@ func (st *State) OpenLibs() {
 	st.openUTF8()
 	st.openCoroutine()
 	st.openDebug()
-	st.openExtensions()
 	st.openPackage()
+	st.openExtensions()
 }
 
 func baseTonumber(st *State, args []Value) []Value {

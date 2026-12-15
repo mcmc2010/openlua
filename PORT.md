@@ -77,6 +77,15 @@ cmd/libopenlua/capi.go            Unity/native C ABI (core only, no io)
       heap usage, so memory numbers differ from the C implementation
 - [ ] full `io`/`os` surface and varinfo-rich error messages everywhere
 
+Round-15 (web extension): added `extensions/lua_web` with a process-level
+`WebApp` table (also `require("webapp")`), `Create/AddHandler/Run`, per-server
+`Get/Post/All/Listen/SetCertFiles/Close`, exact path routing with server routes
+before global fallback, GET/POST-only `All`, HTTPS via pre-Listen cert files,
+blocking `Run` with SIGINT/SIGTERM forced shutdown returning `true`, and
+`res:Write` text responses. Added `cmd/lua-web`, `example/www.lua`, and
+`lua.State.Call/PCall`/`IsFunction` APIs. Extension registration now runs after
+`openPackage` so `require("io")` and `require("webapp")` resolve.
+
 Round-14 (embedding): split the interpreter into the `lua` core package, the
 `cmd/lua` backend CLI, the `cmd/libopenlua` cgo C ABI, and the separate
 `extensions/lua_io` extension. The CLI blank-imports `lua_io`; the Unity/native

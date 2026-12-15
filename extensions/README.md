@@ -29,3 +29,5 @@ packages, so the frontend binary only contains the core.
 Current extensions:
 
 - `lua_io` — Lua `io` library, loaded only by the backend CLI.
+- `lua_web` — small HTTP/HTTPS server API (`WebApp` / `require("webapp")`),
+  loaded by `cmd/lua-web`.

@@ -636,4 +636,9 @@ func Open(st *lua.State) {
 	})
 	iot.RawSet("__index", iot)
 	st.Globals().RawSet("io", iot)
+	if pkg, ok := st.Globals().RawGet("package").(*lua.Table); ok {
+		if loaded, ok := pkg.RawGet("loaded").(*lua.Table); ok {
+			loaded.RawSet("io", iot)
+		}
+	}
 }

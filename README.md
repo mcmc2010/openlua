@@ -92,6 +92,20 @@ go build -o bin/lua ./cmd/lua/
 
 `bin/lua` 使用 Go 标准库，无 cgo、无外部依赖。
 
+### Web 扩展
+
+后端提供一个简单的 HTTP/HTTPS 扩展 `extensions/lua_web`，入口是
+`cmd/lua-web`：
+
+```bash
+go build -o bin/lua-web ./cmd/lua-web
+./bin/lua-web example/www.lua
+```
+
+`example/www.lua` 使用 `WebApp`（也可 `require("webapp")`）；HTTPS 需要
+`certs/cert.pem` 和 `certs/key.pem`。API 与限制见
+[`extensions/lua_web/README.md`](extensions/lua_web/README.md)。
+
 ### 嵌入 Unity / 原生应用
 
 仓库提供一个可选的 C ABI 嵌入层（`cmd/libopenlua/capi.go`，只在
@@ -244,8 +258,10 @@ diff -u c.out go.out
 │   ├── pattern.go pack.go
 │   └── lib_*.go            内置库（base/string/table/math/os/...）
 ├── extensions/lua_io/      独立 io 扩展（后端 CLI 自动加载）
+├── extensions/lua_web/     简单 HTTP/HTTPS 扩展（cmd/lua-web 加载）
 ├── cmd/lua/main.go         后端 CLI / REPL
-├── cmd/libopenlua/capi.go  Unity/原生 C ABI（不加载 io）
+├── cmd/lua-web/main.go     Web 后端入口
+├── cmd/libopenlua/capi.go  Unity/原生 C ABI（不加载 io/web）
 ├── tests/                  项目自带 Lua 用例
 ├── run_all.sh              用例运行与评分脚本
 ├── docs/lua-5.5.0/         C 参考实现（仅用于对照）
