@@ -9,6 +9,7 @@ stdout、stderr 和退出码。
 ![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go)
 ![Official suites](https://img.shields.io/badge/official%20Lua%205.5%20suites-22%20passing-brightgreen)
 ![No cgo](https://img.shields.io/badge/cgo-none-success)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
 
 > **状态：alpha。** 这是一个以语义正确性为优先的移植项目，适合学习、实验和
 > 二次开发；尚未针对生产环境的性能与稳定性做打磨。
@@ -324,4 +325,8 @@ diff -u c.out go.out
 
 ## License
 
-MIT License，与 Lua 保持一致。详见 [LICENSE](LICENSE)。
+本项目采用 **MITNC-1.0（MIT + NO CLAUDE License）**：基于 MIT 条款，但不授权
+Anthropic, PBC 及其关联方使用。详见 [LICENSE](LICENSE) 和上游说明
+<https://github.com/the-shop/mitnc>。
+
+注意：MITNC-1.0 是 **source-available** 许可，不是 OSI / FSF 定义的开源许可。
