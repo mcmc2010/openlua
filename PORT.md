@@ -77,6 +77,39 @@ cmd/libopenlua/capi.go            Unity/native C ABI (core only, no io)
       heap usage, so memory numbers differ from the C implementation
 - [ ] full `io`/`os` surface and varinfo-rich error messages everywhere
 
+Round-22 (request logging): added `WebApp.PrintRequestLog` (default false,
+snapshotted at `Run`) to emit an access-log line per request with method, URI,
+status, bytes, latency and peer IP.
+
+Round-21 (insecure testing connections): added
+`server:AllowInsecureConnection(true)` (before `Listen`, default false). A
+TLS listener remains HTTPS-only; it permits legacy TLS versions and filters
+self-signed certificate rejection log noise. Does not change client-side
+certificate trust.
+
+Round-20 (route access control): implemented `WithLocalAccessOnly`
+(Host header local-host allowlist) and `WithLoopbackAccessOnly` (direct peer
+IP loopback/private-network allowlist) route options; denied requests get 403
+before User State creation.
+
+Round-19 (context helpers): added `context:Timestamp()` (Unix seconds) and
+`context:Latency()` (milliseconds since the HTTP request arrived) for handler
+scripts such as `example/handlers/ping.lua`.
+
+Round-18 (built-in resources): moved default error HTML pages to `native/`
+and embedded them with Go `embed` via the `openlua/native` package; error page
+lookup now tries `<serverPath>/<code>.html` first (deployment override), then
+the embedded page, then plain text.
+
+Round-17 (script caching + dev mode): added `WebApp.DevelopmentMode` (default
+`false`) so handler load/compile/runtime errors return the Lua message and
+traceback in HTTP 500 when enabled; added core `lua.FormatError`.  Added
+`WebApp.CachedLoadScript` (default `true`) to
+cache compiled handler `FuncProto`s across request User States while still
+creating a fresh closure/env per request; `false` reloads/recompiles each
+request.  Added core `CompileChunk`, `State.NewChunkClosure`, and per-closure
+`Closure.Name` so shared prototypes are not mutated by assignment naming.
+
 Round-16 (web user states): split handler code into Lua files registered by
 path/table spec (`{File=..., Func=...}`) and added Go-side `UserStateManager`.
 The Server State holds WebApp/routes/listeners; each HTTP request creates a

@@ -46,16 +46,23 @@ type UserStateManager struct {
 	totalCreated uint64
 	totalClosed  uint64
 	maxActive    int
+
+	cacheMu sync.Mutex
+	cache   map[string]*lua.FuncProto
 }
 
 func newUserStateManager(app *webApp) *UserStateManager {
 	return &UserStateManager{
 		app:    app,
 		active: make(map[uint64]UserStateInfo),
+		cache:  make(map[string]*lua.FuncProto),
 	}
 }
 
-func (m *UserStateManager) handle(spec handlerSpec, w http.ResponseWriter, r *http.Request) {
+func (m *UserStateManager) handle(spec handlerSpec, w http.ResponseWriter, r *http.Request, arrived time.Time) {
+	if arrived.IsZero() {
+		arrived = time.Now()
+	}
 	id := m.register(r, spec)
 	st := lua.NewState()
 	st.OpenSafeLibs()
@@ -66,7 +73,7 @@ func (m *UserStateManager) handle(spec handlerSpec, w http.ResponseWriter, r *ht
 
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		m.app.serveErrorPage(w, http.StatusBadRequest, "Bad Request\n")
+		m.app.serveError(w, http.StatusBadRequest, "Bad Request\n", err)
 		return
 	}
 
@@ -80,31 +87,37 @@ func (m *UserStateManager) handle(spec handlerSpec, w http.ResponseWriter, r *ht
 	ctx.RawSet("req", reqUD)
 	ctx.RawSet("res", resUD)
 	ctx.RawSet("Null", jsonNull)
+	ctx.RawSet("Timestamp", &lua.GoFunction{Name: "Timestamp", Fn: func(st *lua.State, args []lua.Value) []lua.Value {
+		return []lua.Value{time.Now().Unix()}
+	}})
+	ctx.RawSet("Latency", &lua.GoFunction{Name: "Latency", Fn: func(st *lua.State, args []lua.Value) []lua.Value {
+		return []lua.Value{float64(time.Since(arrived)) / float64(time.Millisecond)}
+	}})
 	if spec.withUSM {
 		ctx.RawSet("user_state_manager", newUSMUserdata(m))
 	}
 
-	path, src, err := m.loadHandler(spec.file)
+	proto, path, err := m.loadHandler(spec.file)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "lua web handler load error: %v\n", err)
-		m.app.serveErrorPage(w, http.StatusInternalServerError, "Internal Server Error\n")
+		m.app.serveError(w, http.StatusInternalServerError, "Internal Server Error\n", err)
 		return
 	}
-	results, err := st.DoChunk("@"+path, src)
+	results, err := st.PCall(st.NewChunkClosure(proto), nil)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "lua web handler load error: %v\n", err)
-		m.app.serveErrorPage(w, http.StatusInternalServerError, "Internal Server Error\n")
+		fmt.Fprintf(os.Stderr, "lua web handler load error (%s): %v\n", path, err)
+		m.app.serveError(w, http.StatusInternalServerError, "Internal Server Error\n", err)
 		return
 	}
 	handler, err := resolveHandler(st, results, spec.funcName)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "lua web handler error: %v\n", err)
-		m.app.serveErrorPage(w, http.StatusInternalServerError, "Internal Server Error\n")
+		m.app.serveError(w, http.StatusInternalServerError, "Internal Server Error\n", err)
 		return
 	}
 	if _, err := st.PCall(handler, []lua.Value{ctx}); err != nil {
 		fmt.Fprintf(os.Stderr, "lua web handler error: %v\n", err)
-		m.app.serveErrorPage(w, http.StatusInternalServerError, "Internal Server Error\n")
+		m.app.serveError(w, http.StatusInternalServerError, "Internal Server Error\n", err)
 		return
 	}
 	m.app.writeResponse(w, res)
@@ -184,13 +197,41 @@ func (m *UserStateManager) Get(id uint64) (UserStateInfo, bool) {
 	return info, true
 }
 
-func (m *UserStateManager) loadHandler(file string) (string, []byte, error) {
+func (m *UserStateManager) loadHandler(file string) (*lua.FuncProto, string, error) {
 	path := m.resolveHandlerPath(file)
+	if m.app.cachedLoadScript {
+		m.cacheMu.Lock()
+		if proto, ok := m.cache[path]; ok {
+			m.cacheMu.Unlock()
+			return proto, path, nil
+		}
+		m.cacheMu.Unlock()
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return nil, path, err
+		}
+		proto, err := lua.CompileChunk("@"+path, src)
+		if err != nil {
+			return nil, path, err
+		}
+		m.cacheMu.Lock()
+		if existing, ok := m.cache[path]; ok {
+			m.cacheMu.Unlock()
+			return existing, path, nil
+		}
+		m.cache[path] = proto
+		m.cacheMu.Unlock()
+		return proto, path, nil
+	}
 	src, err := os.ReadFile(path)
 	if err != nil {
-		return path, nil, err
+		return nil, path, err
 	}
-	return path, src, nil
+	proto, err := lua.CompileChunk("@"+path, src)
+	if err != nil {
+		return nil, path, err
+	}
+	return proto, path, nil
 }
 
 func (m *UserStateManager) resolveHandlerPath(file string) string {

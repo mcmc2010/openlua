@@ -28,3 +28,6 @@
 
 # Local TLS certificates
 /certs/
+
+# Local test output
+*.out

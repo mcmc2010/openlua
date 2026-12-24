@@ -33,6 +33,42 @@ func (e *LuaError) Error() string {
 	return fmt.Sprintf("(error object is a %s value)", typeName(e.Value))
 }
 
+// FormatError returns a Lua error message plus traceback when available.
+func FormatError(err error) string {
+	le, ok := err.(*LuaError)
+	if !ok {
+		return err.Error()
+	}
+	msg := le.Error()
+	if le.Traceback != "" {
+		return msg + "\n" + le.Traceback
+	}
+	if len(le.Frames) == 0 {
+		return msg
+	}
+	var b strings.Builder
+	b.WriteString(msg)
+	b.WriteString("\nstack traceback:")
+	frames := le.Frames
+	if len(frames) > 21 {
+		for i := len(frames) - 1; i >= len(frames)-10; i-- {
+			b.WriteString("\n\t")
+			b.WriteString(frameTraceLine(frames[i], frames[i].line))
+		}
+		fmt.Fprintf(&b, "\n\t...\t(skip %d levels)", len(frames)-21)
+		for i := 10; i >= 0; i-- {
+			b.WriteString("\n\t")
+			b.WriteString(frameTraceLine(frames[i], frames[i].line))
+		}
+	} else {
+		for i := len(frames) - 1; i >= 0; i-- {
+			b.WriteString("\n\t")
+			b.WriteString(frameTraceLine(frames[i], frames[i].line))
+		}
+	}
+	return b.String()
+}
+
 // SyntaxError builds a compile-time error with the usual "chunk:line: msg"
 // prefix used by luaG_addinfo.
 func SyntaxError(chunk string, line int, format string, args ...any) {

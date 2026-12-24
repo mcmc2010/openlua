@@ -3,8 +3,14 @@
 package luaweb
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -83,6 +89,14 @@ end`)
     for i = 1, 2000000 do x = x + i end
     context.res:Write("slow")
 end`)
+	writeHandler(t, dir, "boom.lua", `return function(context)
+    error("boom-error")
+end`)
+	writeHandler(t, dir, "meta.lua", `return function(context)
+    context.res:Json({ timestamp = context:Timestamp(), latency = context:Latency() })
+end`)
+	writeHandler(t, dir, "localonly.lua", `return function(context) context.res:Write("local-only") end`)
+	writeHandler(t, dir, "loopback.lua", `return function(context) context.res:Write("loopback-only") end`)
 
 	st := lua.NewState()
 	st.OpenLibs()
@@ -91,6 +105,7 @@ assert(type(WebApp.GetRootPath()) == "string" and #WebApp.GetRootPath() > 0)
 WebApp.SetServerPath("/tmp")
 assert(WebApp.GetServerPath() == "/tmp")
 WebApp.SetRootPath(` + strconv.Quote(dir) + `)
+WebApp.DevelopmentMode = true
 listened = false
 s = WebApp.Create()
 WebApp.AddHandler("GET", "/global", "global.lua")
@@ -109,6 +124,10 @@ s:Get("/usm", "usm.lua", { WithUserStateManager = true })
 s:Get("/nousm", "nousm.lua")
 s:Get("/admin", "admin.lua", { WithUserStateManager = true })
 s:Get("/slow", "slow.lua")
+s:Get("/boom", "boom.lua")
+s:Get("/meta", "meta.lua")
+s:Get("/localonly", "localonly.lua", { WithLocalAccessOnly = true })
+s:Get("/loopback", "loopback.lua", { WithLoopbackAccessOnly = true })
 s:Listen(0, function(err)
     assert(err == nil)
     listened = true
@@ -165,6 +184,12 @@ end)
 	if code, _ = httpGet(t, "PUT", base+"/all", ""); code != http.StatusNotFound {
 		t.Fatalf("PUT /all = %d, want 404 (All is GET/POST only)", code)
 	}
+	if code, body = httpGet(t, "GET", base+"/definitely-not-found", ""); code != http.StatusNotFound || !strings.Contains(body, "<!DOCTYPE html>") || !strings.Contains(body, "/__openlua/error.css") {
+		t.Fatalf("GET missing = %d %q, want built-in HTML 404 with stylesheet", code, body)
+	}
+	if code, body = httpGet(t, "GET", base+"/__openlua/error.css", ""); code != 200 || !strings.Contains(body, "font-family") {
+		t.Fatalf("GET builtin css = %d %q", code, body)
+	}
 	if code, body = httpGet(t, "POST", base+"/post", "abc"); code != 200 || body != "post:abc" {
 		t.Fatalf("POST /post = %d %q", code, body)
 	}
@@ -189,6 +214,49 @@ end)
 	}
 	if code, body = httpGet(t, "GET", base+"/jsonstring", ""); code != 200 || body != `{"code":200,"error":"bad request"}` {
 		t.Fatalf("GET /jsonstring = %d %q", code, body)
+	}
+	now := time.Now().Unix()
+	if code, body = httpGet(t, "GET", base+"/meta", ""); code != 200 {
+		t.Fatalf("GET /meta = %d %q", code, body)
+	}
+	var meta map[string]float64
+	if err := json.Unmarshal([]byte(body), &meta); err != nil {
+		t.Fatalf("GET /meta invalid body %q: %v", body, err)
+	}
+	if ts := int64(meta["timestamp"]); ts < now-5 || ts > now+5 {
+		t.Fatalf("GET /meta timestamp = %v, want near %d", meta["timestamp"], now)
+	}
+	if meta["latency"] < 0 {
+		t.Fatalf("GET /meta latency = %v, want >= 0", meta["latency"])
+	}
+	// Local-only routes require a local Host header.
+	if code, body = httpGet(t, "GET", base+"/localonly", ""); code != 200 || body != "local-only" {
+		t.Fatalf("GET /localonly = %d %q, want 200", code, body)
+	}
+	localReq, _ := http.NewRequest("GET", base+"/localonly", nil)
+	localReq.Host = "example.com"
+	localResp, err := (&http.Client{Timeout: 2 * time.Second}).Do(localReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	localResp.Body.Close()
+	if localResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("GET /localonly with Host example.com = %d, want 403", localResp.StatusCode)
+	}
+	// Loopback/private routes check the direct peer, not X-Forwarded-For.
+	lbReq, _ := http.NewRequest("GET", base+"/loopback", nil)
+	lbReq.Header.Set("X-Forwarded-For", "8.8.8.8")
+	lbResp, err := (&http.Client{Timeout: 2 * time.Second}).Do(lbReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lb, _ := io.ReadAll(lbResp.Body)
+	lbResp.Body.Close()
+	if lbResp.StatusCode != 200 || string(lb) != "loopback-only" {
+		t.Fatalf("GET /loopback = %d %q, want 200 ignoring spoofed XFF", lbResp.StatusCode, lb)
+	}
+	if code, body = httpGet(t, "GET", base+"/boom", ""); code != 500 || !strings.Contains(body, "boom-error") || !strings.Contains(body, "dev-error") || !strings.Contains(body, "/__openlua/error.css") {
+		t.Fatalf("GET /boom = %d %q, want 500 HTML with error detail and CSS", code, body)
 	}
 	if code, body = httpGet(t, "GET", base+"/table", ""); code != 200 || body != "table" {
 		t.Fatalf("GET /table = %d %q", code, body)
@@ -341,4 +409,297 @@ ipv6:Listen({ Port = 0, IPv6 = true })
 	if err := st.DoString("=test", []byte("v4:Close(); v6:Close(); def:Close(); ipv6:Close()")); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestCachedLoadScript(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "handler.lua")
+	if err := os.WriteFile(file, []byte(`return function(context) context.res:Write("v1") end`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	st := lua.NewState()
+	app := newWebApp(st)
+	app.rootPath = dir
+	app.serverPath = dir
+
+	// Default: cached (compiled once per path), development mode off.
+	if !app.cachedLoadScript {
+		t.Fatal("default cachedLoadScript should be true")
+	}
+	if app.developmentMode {
+		t.Fatal("default developmentMode should be false")
+	}
+	p1, _, err := app.users.loadHandler("handler.lua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte(`return function(context) context.res:Write("v2") end`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	p2, _, err := app.users.loadHandler("handler.lua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p1 != p2 {
+		t.Fatal("cached mode should reuse compiled handler")
+	}
+
+	// Disabled: reload and recompile every request.
+	app.cachedLoadScript = false
+	p3, _, err := app.users.loadHandler("handler.lua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte(`return function(context) context.res:Write("v3") end`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	p4, _, err := app.users.loadHandler("handler.lua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p3 == p4 {
+		t.Fatal("uncached mode should recompile handler")
+	}
+}
+
+func TestAccessRestrictions(t *testing.T) {
+	for _, host := range []string{
+		"localhost", "localhost:8443", "foo.localhost", "127.0.0.1:8080",
+		"[::1]:8443", "[::1]", "127.1.2.3",
+	} {
+		if !isLocalHostHeader(host) {
+			t.Errorf("host %q should be allowed as local", host)
+		}
+	}
+	for _, host := range []string{
+		"", "example.com", "192.168.1.10:8443", "8.8.8.8", "localhost.example.com",
+	} {
+		if isLocalHostHeader(host) {
+			t.Errorf("host %q should not be allowed as local", host)
+		}
+	}
+	for _, remote := range []string{
+		"127.0.0.1:1234", "[::1]:1234", "192.168.1.10:1234", "10.0.0.5:1234",
+		"172.16.4.2:1234", "100.64.1.2:1234", "[fd00::1]:1234", "[fe80::1]:1234",
+	} {
+		if !isLocalRemoteAddr(remote) {
+			t.Errorf("remote %q should be allowed as local/loopback", remote)
+		}
+	}
+	for _, remote := range []string{
+		"", "8.8.8.8:1234", "1.1.1.1:443", "[2001:4860:4860::8888]:443", "not-an-ip",
+	} {
+		if isLocalRemoteAddr(remote) {
+			t.Errorf("remote %q should not be allowed", remote)
+		}
+	}
+	req, _ := http.NewRequest("GET", "http://localhost/", nil)
+	if !(handlerSpec{}).allowRequest(req) {
+		t.Fatal("default route should allow all requests")
+	}
+	req.RemoteAddr = "8.8.8.8:1234"
+	req.Host = "example.com"
+	if (handlerSpec{localAccessOnly: true}).allowRequest(req) {
+		t.Fatal("local-only route should reject non-local Host")
+	}
+	if (handlerSpec{loopbackAccessOnly: true}).allowRequest(req) {
+		t.Fatal("loopback-only route should reject public remote address")
+	}
+}
+
+func writeSelfSignedCert(t *testing.T, dir string) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	if err := os.WriteFile(filepath.Join(dir, "cert.pem"), certPEM, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "key.pem"), keyPEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAllowInsecureConnection(t *testing.T) {
+	dir := t.TempDir()
+	writeHandler(t, dir, "hello.lua", `return function(context) context.res:Write("Hello World!") end`)
+	writeSelfSignedCert(t, dir)
+
+	st := lua.NewState()
+	st.OpenLibs()
+	script := `
+WebApp.SetRootPath(` + strconv.Quote(dir) + `)
+s = WebApp.Create()
+s:Get("/hello", "hello.lua")
+s:SetCertFiles("cert.pem", "key.pem")
+s:AllowInsecureConnection(true)
+s:Listen({ Port = 0, Host = "127.0.0.1" })
+local ok, err = pcall(function() s:AllowInsecureConnection(false) end)
+assert(not ok and string.find(err, "before Listen"), tostring(err))
+`
+	if err := st.DoString("=test", []byte(script)); err != nil {
+		t.Fatal(err)
+	}
+	u := st.Globals().RawGet("s").(*lua.Userdata)
+	srv := u.Data.(*webServer)
+	_, port, err := net.SplitHostPort(srv.listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	servers := lua.NewTable()
+	servers.RawSet(int64(1), u)
+	runFn := st.Globals().RawGet("WebApp").(*lua.Table).RawGet("Run")
+	er := make(chan error, 1)
+	go func() {
+		_, err := st.PCall(runFn, []lua.Value{servers})
+		er <- err
+	}()
+
+	base := "127.0.0.1:" + port
+	tlsClient := &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+	resp, err := tlsClient.Get("https://" + base + "/hello")
+	if err != nil {
+		t.Fatalf("HTTPS with insecure test client: %v", err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || string(b) != "Hello World!" {
+		t.Fatalf("HTTPS over insecure listener = %d %q", resp.StatusCode, b)
+	}
+	// Even with AllowInsecureConnection, a TLS listener must reject plaintext HTTP.
+	plainClient := &http.Client{Timeout: 500 * time.Millisecond}
+	if resp, err := plainClient.Get("http://" + base + "/hello"); err == nil {
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			t.Fatalf("plaintext HTTP on TLS port returned 200, must not be accessible")
+		}
+	}
+	if err := syscall.Kill(os.Getpid(), syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-er:
+		if err != nil {
+			t.Fatalf("Run returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not return after SIGINT")
+	}
+	st.Close()
+}
+
+func TestPrintRequestLog(t *testing.T) {
+	dir := t.TempDir()
+	writeHandler(t, dir, "hello.lua", `return function(context) context.res:Write("Hello") end`)
+
+	st := lua.NewState()
+	st.OpenLibs()
+	script := `
+WebApp.SetRootPath(` + strconv.Quote(dir) + `)
+WebApp.PrintRequestLog = true
+s = WebApp.Create()
+s:Get("/hello", "hello.lua")
+s:Listen({ Port = 0, Host = "127.0.0.1" })
+`
+	if err := st.DoString("=test", []byte(script)); err != nil {
+		t.Fatal(err)
+	}
+	u := st.Globals().RawGet("s").(*lua.Userdata)
+	srv := u.Data.(*webServer)
+	_, port, err := net.SplitHostPort(srv.listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldStderr := os.Stderr
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = pw
+	restored := false
+	restoreStderr := func() string {
+		if restored {
+			return ""
+		}
+		restored = true
+		pw.Close()
+		os.Stderr = oldStderr
+		b, _ := io.ReadAll(pr)
+		pr.Close()
+		return string(b)
+	}
+	defer func() {
+		if !restored {
+			restoreStderr()
+		}
+	}()
+
+	servers := lua.NewTable()
+	servers.RawSet(int64(1), u)
+	runFn := st.Globals().RawGet("WebApp").(*lua.Table).RawGet("Run")
+	er := make(chan error, 1)
+	go func() {
+		_, err := st.PCall(runFn, []lua.Value{servers})
+		er <- err
+	}()
+
+	base := "http://127.0.0.1:" + port
+	var code int
+	for i := 0; i < 100; i++ {
+		req, _ := http.NewRequest("GET", base+"/hello", nil)
+		resp, err := (&http.Client{Timeout: 200 * time.Millisecond}).Do(req)
+		if err == nil {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			code = resp.StatusCode
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if code != 200 {
+		t.Fatalf("GET /hello = %d, want 200", code)
+	}
+	if err := syscall.Kill(os.Getpid(), syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-er:
+		if err != nil {
+			t.Fatalf("Run returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not return after SIGINT")
+	}
+	logs := restoreStderr()
+	if !strings.Contains(logs, "GET /hello") || !strings.Contains(logs, " 200 ") ||
+		!strings.Contains(logs, "remote=127.0.0.1") {
+		t.Fatalf("request log = %q, want method/path/status/remote", logs)
+	}
+	st.Close()
 }

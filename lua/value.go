@@ -27,6 +27,7 @@ type Closure struct {
 	Env     *Env
 	Upvals  []*Value
 	UpNames []string
+	Name    string
 }
 
 type Coroutine struct {

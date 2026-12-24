@@ -604,7 +604,7 @@ func frameLocals(fr frame) ([]string, []*Value) {
 		cells[i], cells[j] = cells[j], cells[i]
 	}
 	if fr.cl != nil && fr.cl.Proto.IsVararg {
-		switch fr.cl.Proto.Name {
+		switch closureName(fr.cl) {
 		case "main chunk", "chunk", "REPL":
 		default:
 			names = append([]string{"(vararg table)"}, names...)

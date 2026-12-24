@@ -69,17 +69,17 @@ func (st *State) SetDecimalComma(v bool) { st.decComma = v }
 // Traceback returns the current Lua stack traceback.
 func (st *State) Traceback() string { return st.traceback() }
 
-// DoChunk compiles and runs a chunk, returning its results.  Lua errors are
-// returned as *LuaError.
-func (st *State) DoChunk(name string, src []byte) (res []Value, err error) {
+// CompileChunk parses a chunk into an immutable FuncProto that can be
+// instantiated later in one or more States.
+func CompileChunk(name string, src []byte) (*FuncProto, error) {
 	if name == "" {
 		name = "=string"
 	}
-	block, perr := Parse(name, src)
-	if perr != nil {
-		return nil, perr
+	block, err := Parse(name, src)
+	if err != nil {
+		return nil, err
 	}
-	cl := st.newClosure(&FuncProto{
+	return &FuncProto{
 		Body:       block,
 		IsVararg:   true,
 		Name:       "main chunk",
@@ -87,7 +87,23 @@ func (st *State) DoChunk(name string, src []byte) (res []Value, err error) {
 		UpvalNames: block.UpvalNames,
 		LastLine:   block.LastLine,
 		Source:     block.Source,
-	}, (&Env{}).bind("_ENV", st.globals))
+	}, nil
+}
+
+// NewChunkClosure creates a fresh closure for proto bound to this State's
+// global environment.
+func (st *State) NewChunkClosure(proto *FuncProto) *Closure {
+	return st.newClosure(proto, (&Env{}).bind("_ENV", st.globals))
+}
+
+// DoChunk compiles and runs a chunk, returning its results.  Lua errors are
+// returned as *LuaError.
+func (st *State) DoChunk(name string, src []byte) (res []Value, err error) {
+	proto, perr := CompileChunk(name, src)
+	if perr != nil {
+		return nil, perr
+	}
+	cl := st.NewChunkClosure(proto)
 	defer func() {
 		if r := recover(); r != nil {
 			if le, ok := r.(*LuaError); ok {

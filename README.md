@@ -260,6 +260,7 @@ diff -u c.out go.out
 │   └── lib_*.go            内置库（base/string/table/math/os/...）
 ├── extensions/lua_io/      独立 io 扩展（后端 CLI 自动加载）
 ├── extensions/lua_web/     简单 HTTP/HTTPS 扩展（cmd/lua-web 加载）
+├── native/                 内建资源（go:embed，如默认错误页）
 ├── cmd/lua/main.go         后端 CLI / REPL
 ├── cmd/lua-web/main.go     Web 后端入口
 ├── cmd/libopenlua/capi.go  Unity/原生 C ABI（不加载 io/web）

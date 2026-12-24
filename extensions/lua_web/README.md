@@ -39,12 +39,61 @@ A handler file can also return a table containing the function (`{ File =
 (default `handle`).
 
 Route registration (`Get/Post/All/AddHandler`) accepts an optional options
-table.  `WithUserStateManager = true` injects `context.user_state_manager`; all
-other handlers do not get that field.
+table:
+
+- `WithUserStateManager = true` injects `context.user_state_manager`; all
+  other handlers do not get that field.
+- `WithLocalAccessOnly = true` only allows requests whose `Host` is a local
+  hostname/IP (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`).  Other
+  requests receive `403 Forbidden`.
+- `WithLoopbackAccessOnly = true` only allows requests whose direct peer
+  address is loopback or a local/private network address (`127.0.0.0/8`,
+  `::1`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`,
+  link-local, and CGNAT `100.64.0.0/10`).  Other requests receive
+  `403 Forbidden`.  This check uses the TCP peer address, not
+  `X-Forwarded-For`, so forwarded headers cannot bypass it.
+
+Both access checks are enforced before a User State is created.
 
 Handler paths are resolved as absolute, then relative to the App root
 (`WebApp.GetRootPath()`), then relative to the Web root
 (`WebApp.GetServerPath()`).
+
+### Script caching
+
+`WebApp.CachedLoadScript` defaults to `true`:
+
+- `true`: handler files are read/compiled once per path into an immutable
+  `FuncProto`; each request still gets a fresh User State and a fresh closure
+  from that proto, but does not re-read/re-parse the file.
+- `false`: every request re-reads and recompiles the handler file (as in
+  `example/www.lua`, useful for development/hot reload).
+
+The value is snapshotted when `WebApp.Run` starts, so set it before `Run`.
+
+### Development mode
+
+`WebApp.DevelopmentMode` defaults to `false` and is also snapshotted at `Run`:
+
+- `false`: handler load/compile/runtime errors use the normal 500 error page
+  (`www/500.html` if present) or plain `Internal Server Error`.
+- `true`: HTTP 500/400 responses render a styled HTML developer error page
+  (using `/__openlua/error.css`) with the escaped Lua error message and stack
+  traceback, making browser debugging easier.  Do not enable this in
+  production.
+
+### Request logging
+
+`WebApp.PrintRequestLog` defaults to `false` and is snapshotted at `Run`.
+When enabled, every request logs one access line to stderr after the response
+is produced, including built-in resources and error responses:
+
+```
+2026-12-24 18:00:00 [web] GET /ping 200 12B 0.48ms remote=127.0.0.1
+```
+
+Fields: timestamp, method, request URI (path + query), status code, response
+bytes, latency and direct peer IP.
 
 ### State split
 
@@ -115,6 +164,20 @@ server:SetCertFiles("certs/cert.pem", "certs/key.pem")
 server:Listen({ Port = 8443, IPv6 = true })
 ```
 
+### Insecure testing connections
+
+`server:AllowInsecureConnection(true)` (default `false`, must be called before
+`Listen`) is intended only for local testing:
+
+- A TLS listener still serves **HTTPS only**; plaintext HTTP is rejected.
+- It allows legacy TLS versions (TLS 1.0/1.1) and suppresses server-side log
+  noise from clients rejecting a self-signed certificate
+  (`remote error: tls: unknown certificate`).
+- It cannot make TLS clients trust a self-signed certificate; HTTPS clients
+  still need to trust the certificate or disable verification (`curl -k`,
+  browser proceed, `InsecureSkipVerify: true`, etc.).  Keep it disabled in
+  production.
+
 Default `Listen(port)` binds IPv4 `0.0.0.0` only.  `IPv6 = true` binds a
 dual-stack socket on `[::]` that accepts both IPv6 and IPv4 clients.  When a
 specific IPv6 address is given via `Host`/`IP`/`Address` (e.g.
@@ -132,6 +195,12 @@ and raises a Lua error on failure.  `Run` starts accepting requests.
 - `context.res` — response object
 - `context.Null` — JSON null sentinel for `res:Json` (a Lua `nil` value
   removes the key entirely; use `context.Null` to emit `"key":null`)
+
+Context methods:
+
+- `context:Timestamp()` -> current Unix time in seconds
+- `context:Latency()` -> milliseconds elapsed since the server received the
+  request (including queueing/handler loading time)
 
 Request methods (on `context.req`):
 
@@ -179,6 +248,9 @@ file exists, e.g. `res:Code(404)` serves `www/404.html`.
 - Handler Lua errors are logged and produce HTTP 500; configuration errors
   (`Listen`, `SetCertFiles`, `Run`) raise Lua errors so Lua can print/recover
   them.
-- Error responses look for `<serverPath>/<status>.html` (e.g. `www/404.html`,
-  `www/500.html`); if missing they fall back to plain text.  Shipped pages:
+- Error responses look for `<serverPath>/<status>.html` (e.g. `www/404.html`)
+  first, then fall back to the embedded pages in `native/` (`native/404.html`,
+  etc.); if neither exists, plain text is returned.  Built-in pages:
   `400, 401, 403, 404, 405, 408, 413, 429, 500, 502, 503, 504`.
+- Built-in resources are served under the reserved prefix `/__openlua/`, e.g.
+  `/__openlua/error.css` (used by the default error pages).

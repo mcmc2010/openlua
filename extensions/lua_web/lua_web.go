@@ -3,7 +3,9 @@ package luaweb
 import (
 	"crypto/tls"
 	"fmt"
+	"html"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"openlua/lua"
+	"openlua/native"
 )
 
 // WebApp is a process-level singleton; in practice there is one Lua State per
@@ -25,20 +28,26 @@ type routeKey struct {
 }
 
 type handlerSpec struct {
-	file     string
-	funcName string
-	withUSM  bool
+	file               string
+	funcName           string
+	withUSM            bool
+	localAccessOnly    bool
+	loopbackAccessOnly bool
 }
 
 type webApp struct {
-	st            *lua.State
-	routes        map[routeKey]handlerSpec
-	serverMeta    *lua.Table
-	users         *UserStateManager
-	running       bool
-	rootPath      string
-	serverPath    string
-	serverPathSet bool
+	st               *lua.State
+	routes           map[routeKey]handlerSpec
+	serverMeta       *lua.Table
+	users            *UserStateManager
+	running          bool
+	rootPath         string
+	serverPath       string
+	serverPathSet    bool
+	table            *lua.Table
+	cachedLoadScript bool
+	developmentMode  bool
+	printRequestLog  bool
 }
 
 type webServer struct {
@@ -50,6 +59,7 @@ type webServer struct {
 	httpServer     *http.Server
 	listenCallback lua.Value
 	closed         bool
+	allowInsecure  bool
 }
 
 type webRequest struct {
@@ -64,10 +74,11 @@ type webResponse struct {
 }
 
 type webJob struct {
-	srv  *webServer
-	w    http.ResponseWriter
-	r    *http.Request
-	done chan struct{}
+	srv     *webServer
+	w       http.ResponseWriter
+	r       *http.Request
+	arrived time.Time
+	done    chan struct{}
 }
 
 func init() {
@@ -87,6 +98,10 @@ func Open(st *lua.State) {
 	tbl.RawSet("GetServerPath", &lua.GoFunction{Name: "GetServerPath", Fn: app.getServerPath})
 	tbl.RawSet("SetServerPath", &lua.GoFunction{Name: "SetServerPath", Fn: app.setServerPath})
 	tbl.RawSet("Null", jsonNull)
+	tbl.RawSet("CachedLoadScript", true)
+	tbl.RawSet("DevelopmentMode", false)
+	tbl.RawSet("PrintRequestLog", false)
+	app.table = tbl
 
 	st.Globals().RawSet("WebApp", tbl)
 	if pkg, ok := st.Globals().RawGet("package").(*lua.Table); ok {
@@ -102,10 +117,11 @@ func newWebApp(st *lua.State) *webApp {
 		root = "."
 	}
 	app := &webApp{
-		st:         st,
-		routes:     make(map[routeKey]handlerSpec),
-		rootPath:   root,
-		serverPath: root,
+		st:               st,
+		routes:           make(map[routeKey]handlerSpec),
+		rootPath:         root,
+		serverPath:       root,
+		cachedLoadScript: true,
 	}
 	app.users = newUserStateManager(app)
 	app.serverMeta = lua.NewTable()
@@ -123,6 +139,7 @@ func newWebApp(st *lua.State) *webApp {
 	}})
 	serverMethods.RawSet("Listen", &lua.GoFunction{Name: "Listen", Fn: app.listen})
 	serverMethods.RawSet("SetCertFiles", &lua.GoFunction{Name: "SetCertFiles", Fn: app.setCertFiles})
+	serverMethods.RawSet("AllowInsecureConnection", &lua.GoFunction{Name: "AllowInsecureConnection", Fn: app.allowInsecureConnection})
 	serverMethods.RawSet("Close", &lua.GoFunction{Name: "Close", Fn: app.closeServer})
 	app.serverMeta.RawSet("__index", serverMethods)
 
@@ -225,7 +242,10 @@ func (app *webApp) addHandler(st *lua.State, args []lua.Value) []lua.Value {
 	method := strings.ToUpper(lua.StringArg(st, args, 0))
 	path := lua.StringArg(st, args, 1)
 	spec := parseHandlerSpec(st, lua.Arg(args, 2))
-	spec.withUSM = parseRouteOptions(st, lua.Arg(args, 3))
+	opts := parseRouteOptions(st, lua.Arg(args, 3))
+	spec.withUSM = opts.withUSM
+	spec.localAccessOnly = opts.localAccessOnly
+	spec.loopbackAccessOnly = opts.loopbackAccessOnly
 	app.addRoute(app.routes, st, method, path, spec)
 	return nil
 }
@@ -237,7 +257,10 @@ func (app *webApp) addServerRoute(st *lua.State, args []lua.Value, method string
 	}
 	path := lua.StringArg(st, args, 1)
 	spec := parseHandlerSpec(st, lua.Arg(args, 2))
-	spec.withUSM = parseRouteOptions(st, lua.Arg(args, 3))
+	opts := parseRouteOptions(st, lua.Arg(args, 3))
+	spec.withUSM = opts.withUSM
+	spec.localAccessOnly = opts.localAccessOnly
+	spec.loopbackAccessOnly = opts.loopbackAccessOnly
 	app.addRoute(srv.routes, st, method, path, spec)
 	return nil
 }
@@ -281,15 +304,25 @@ func parseHandlerSpec(st *lua.State, v lua.Value) handlerSpec {
 	}
 }
 
-func parseRouteOptions(st *lua.State, v lua.Value) bool {
+type routeOptions struct {
+	withUSM            bool
+	localAccessOnly    bool
+	loopbackAccessOnly bool
+}
+
+func parseRouteOptions(st *lua.State, v lua.Value) routeOptions {
 	if v == nil {
-		return false
+		return routeOptions{}
 	}
 	tbl, ok := v.(*lua.Table)
 	if !ok {
 		st.RaiseError("route options must be a table (got %s)", st.TypeNameOf(v))
 	}
-	return lua.Truthy(tbl.RawGet("WithUserStateManager"))
+	return routeOptions{
+		withUSM:            lua.Truthy(tbl.RawGet("WithUserStateManager")),
+		localAccessOnly:    lua.Truthy(tbl.RawGet("WithLocalAccessOnly")),
+		loopbackAccessOnly: lua.Truthy(tbl.RawGet("WithLoopbackAccessOnly")),
+	}
 }
 
 func (app *webApp) addRoute(routes map[routeKey]handlerSpec, st *lua.State, method, path string, spec handlerSpec) {
@@ -331,6 +364,15 @@ func (app *webApp) setCertFiles(st *lua.State, args []lua.Value) []lua.Value {
 	srv.certFile = certFile
 	srv.keyFile = keyFile
 	srv.cert = &cert
+	return []lua.Value{true}
+}
+
+func (app *webApp) allowInsecureConnection(st *lua.State, args []lua.Value) []lua.Value {
+	srv := serverFrom(st, lua.Arg(args, 0))
+	if srv.listener != nil {
+		st.RaiseError("AllowInsecureConnection must be called before Listen")
+	}
+	srv.allowInsecure = lua.Truthy(lua.Arg(args, 1))
 	return []lua.Value{true}
 }
 
@@ -411,7 +453,14 @@ func (app *webApp) listen(st *lua.State, args []lua.Value) []lua.Value {
 		st.RaiseError("Listen failed: %v", err)
 	}
 	if srv.cert != nil {
-		ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{*srv.cert}})
+		tlsCfg := &tls.Config{Certificates: []tls.Certificate{*srv.cert}}
+		if srv.allowInsecure {
+			// Insecure testing mode still serves HTTPS only; it permits legacy
+			// TLS versions/ciphers and suppresses client cert-rejection log
+			// noise. Plaintext HTTP is never accepted on a TLS listener.
+			tlsCfg.MinVersion = tls.VersionTLS10
+		}
+		ln = tls.NewListener(ln, tlsCfg)
 	}
 	srv.listener = ln
 	if cb != nil {
@@ -461,6 +510,21 @@ func (app *webApp) run(st *lua.State, args []lua.Value) []lua.Value {
 		}
 	}
 
+	app.cachedLoadScript = true
+	app.developmentMode = false
+	app.printRequestLog = false
+	if app.table != nil {
+		if v := app.table.RawGet("CachedLoadScript"); v != nil {
+			app.cachedLoadScript = lua.Truthy(v)
+		}
+		if v := app.table.RawGet("DevelopmentMode"); v != nil {
+			app.developmentMode = lua.Truthy(v)
+		}
+		if v := app.table.RawGet("PrintRequestLog"); v != nil {
+			app.printRequestLog = lua.Truthy(v)
+		}
+	}
+
 	jobs := make(chan webJob, 64)
 	stopCh := make(chan struct{})
 	errCh := make(chan error, len(servers))
@@ -475,11 +539,12 @@ func (app *webApp) run(st *lua.State, args []lua.Value) []lua.Value {
 		srv := srv
 		srv.httpServer = &http.Server{
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				job := webJob{srv: srv, w: w, r: r, done: make(chan struct{})}
+				lw := &logResponseWriter{ResponseWriter: w}
+				job := webJob{srv: srv, w: lw, r: r, arrived: time.Now(), done: make(chan struct{})}
 				select {
 				case jobs <- job:
 				case <-stopCh:
-					app.serveErrorPage(w, http.StatusServiceUnavailable, "server stopping\n")
+					app.serveErrorPage(lw, http.StatusServiceUnavailable, "server stopping\n")
 					return
 				}
 				select {
@@ -487,6 +552,9 @@ func (app *webApp) run(st *lua.State, args []lua.Value) []lua.Value {
 				case <-stopCh:
 				}
 			}),
+		}
+		if srv.allowInsecure {
+			srv.httpServer.ErrorLog = log.New(tlsErrorFilter{next: os.Stderr}, "", log.LstdFlags)
 		}
 		wg.Add(1)
 		go func() {
@@ -552,9 +620,145 @@ func (app *webApp) run(st *lua.State, args []lua.Value) []lua.Value {
 	}
 }
 
-func (app *webApp) serveErrorPage(w http.ResponseWriter, code int, fallback string) {
+func (spec handlerSpec) allowRequest(r *http.Request) bool {
+	if spec.localAccessOnly && !isLocalHostHeader(r.Host) {
+		return false
+	}
+	if spec.loopbackAccessOnly && !isLocalRemoteAddr(r.RemoteAddr) {
+		return false
+	}
+	return true
+}
+
+func hostWithoutPort(hostport string) string {
+	host := strings.TrimSpace(hostport)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	host = strings.TrimSuffix(host, ".")
+	return strings.ToLower(host)
+}
+
+func isLocalHostHeader(hostport string) bool {
+	host := hostWithoutPort(hostport)
+	if host == "" {
+		return false
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func isLocalRemoteAddr(remote string) bool {
+	host := hostWithoutPort(remote)
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		// 100.64.0.0/10 (carrier-grade NAT) is commonly used on local/private
+		// container networks.
+		return v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
+	}
+	return false
+}
+
+// tlsErrorFilter drops the noisy server-side log produced when a TLS client
+// rejects a self-signed certificate during testing.
+type tlsErrorFilter struct {
+	next io.Writer
+}
+
+func (f tlsErrorFilter) Write(p []byte) (int, error) {
+	msg := string(p)
+	if strings.Contains(msg, "TLS handshake error") &&
+		(strings.Contains(msg, "unknown certificate") ||
+			strings.Contains(msg, "bad certificate") ||
+			strings.Contains(msg, "certificate unknown")) {
+		return len(p), nil
+	}
+	return f.next.Write(p)
+}
+
+func (app *webApp) serveError(w http.ResponseWriter, code int, fallback string, err error) {
+	if app.developmentMode && err != nil {
+		title := http.StatusText(code)
+		if title == "" {
+			title = "Error"
+		}
+		msg := lua.FormatError(err)
+		page := `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>` + fmt.Sprintf("%d %s", code, html.EscapeString(title)) + `</title>
+<link rel="stylesheet" href="/__openlua/error.css">
+</head>
+<body>
+<main class="card dev-card">
+  <div class="code">` + fmt.Sprintf("%d", code) + `</div>
+  <h1>` + html.EscapeString(title) + `</h1>
+  <p>开发模式错误详情</p>
+  <pre class="dev-error">` + html.EscapeString(msg) + `</pre>
+  <a href="/">返回首页</a>
+  <p class="server">OpenLua Server · Development Mode</p>
+</main>
+</body>
+</html>
+`
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(code)
+		_, _ = io.WriteString(w, page)
+		return
+	}
+	app.serveErrorPage(w, code, fallback)
+}
+
+func (app *webApp) errorPage(code int) ([]byte, bool) {
 	path := filepath.Join(app.serverPath, fmt.Sprintf("%d.html", code))
 	if data, err := os.ReadFile(path); err == nil {
+		return data, true
+	}
+	return native.ErrorPage(code)
+}
+
+func (app *webApp) serveEmbeddedResource(w http.ResponseWriter, name string) {
+	if name == "" || strings.Contains(name, "..") || strings.HasPrefix(name, "/") {
+		app.serveErrorPage(w, http.StatusNotFound, "404 page not found\n")
+		return
+	}
+	data, err := native.Files.ReadFile(name)
+	if err != nil {
+		app.serveErrorPage(w, http.StatusNotFound, "404 page not found\n")
+		return
+	}
+	ctype := "application/octet-stream"
+	switch filepath.Ext(name) {
+	case ".css":
+		ctype = "text/css; charset=utf-8"
+	case ".html":
+		ctype = "text/html; charset=utf-8"
+	}
+	w.Header().Set("Content-Type", ctype)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (app *webApp) serveErrorPage(w http.ResponseWriter, code int, fallback string) {
+	if data, ok := app.errorPage(code); ok {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.WriteHeader(code)
@@ -565,18 +769,72 @@ func (app *webApp) serveErrorPage(w http.ResponseWriter, code int, fallback stri
 }
 
 func (app *webApp) handleJob(job webJob) {
+	lw, _ := job.w.(*logResponseWriter)
 	defer func() {
 		if r := recover(); r != nil {
 			fmt.Fprintf(os.Stderr, "lua web handler panic: %v\n", r)
-			app.serveErrorPage(job.w, http.StatusInternalServerError, "Internal Server Error\n")
+			app.serveError(job.w, http.StatusInternalServerError, "Internal Server Error\n", fmt.Errorf("panic: %v", r))
+		}
+		if lw != nil && app.printRequestLog {
+			app.logRequest(job.r, lw, time.Since(job.arrived))
 		}
 	}()
+	if strings.HasPrefix(job.r.URL.Path, "/__openlua/") {
+		app.serveEmbeddedResource(job.w, strings.TrimPrefix(job.r.URL.Path, "/__openlua/"))
+		return
+	}
 	spec, ok := app.lookup(job.srv, job.r.Method, job.r.URL.Path)
 	if !ok {
 		app.serveErrorPage(job.w, http.StatusNotFound, "404 page not found\n")
 		return
 	}
-	app.users.handle(spec, job.w, job.r)
+	if !spec.allowRequest(job.r) {
+		app.serveErrorPage(job.w, http.StatusForbidden, "403 Forbidden\n")
+		return
+	}
+	app.users.handle(spec, job.w, job.r, job.arrived)
+}
+
+type logResponseWriter struct {
+	http.ResponseWriter
+	status int
+	bytes  int
+}
+
+func (w *logResponseWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *logResponseWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	n, err := w.ResponseWriter.Write(p)
+	w.bytes += n
+	return n, err
+}
+
+func (app *webApp) logRequest(r *http.Request, w *logResponseWriter, elapsed time.Duration) {
+	status := w.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	remote := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(remote); err == nil {
+		remote = host
+	}
+	fmt.Fprintf(os.Stderr, "%s [web] %s %s %d %dB %.2fms remote=%s\n",
+		time.Now().Format("2006-01-02 15:04:05"),
+		r.Method,
+		r.URL.RequestURI(),
+		status,
+		w.bytes,
+		float64(elapsed)/float64(time.Millisecond),
+		remote,
+	)
 }
 
 func (app *webApp) writeResponse(w http.ResponseWriter, res *webResponse) {
@@ -590,8 +848,7 @@ func (app *webApp) writeResponse(w http.ResponseWriter, res *webResponse) {
 	}
 	responseBody := res.body.String()
 	if responseBody == "" && res.status >= 400 && res.status <= 599 && w.Header().Get("Content-Type") == "" {
-		path := filepath.Join(app.serverPath, fmt.Sprintf("%d.html", res.status))
-		if data, err := os.ReadFile(path); err == nil {
+		if data, ok := app.errorPage(res.status); ok {
 			responseBody = string(data)
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("X-Content-Type-Options", "nosniff")

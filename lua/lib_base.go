@@ -561,7 +561,7 @@ func baseLoad(st *State, args []Value) []Value {
 			proto.NoDebug = true
 			markStrippedBlock(proto.Body)
 		}
-		cl := &Closure{Proto: proto, Env: (&Env{}).bind("_ENV", envVal), UpNames: proto.UpvalNames}
+		cl := &Closure{Proto: proto, Env: (&Env{}).bind("_ENV", envVal), UpNames: proto.UpvalNames, Name: proto.Name}
 		for _, n := range proto.UpvalNames {
 			cell := new(Value)
 			if n == "_ENV" {

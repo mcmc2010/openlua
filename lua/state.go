@@ -378,7 +378,7 @@ func (st *State) call(fn Value, args []Value) []Value {
 const maxCallDepth = 1000
 
 func (st *State) newClosure(p *FuncProto, env *Env) *Closure {
-	cl := &Closure{Proto: p, Env: env, UpNames: p.UpvalNames}
+	cl := &Closure{Proto: p, Env: env, UpNames: p.UpvalNames, Name: p.Name}
 	for _, n := range p.UpvalNames {
 		if c, ok := env.lookup(n); ok {
 			cl.Upvals = append(cl.Upvals, c)
@@ -517,7 +517,7 @@ func (st *State) runFrame(cl *Closure, args []Value, line int) (results []Value,
 		what = "hook"
 	}
 	if name == "" {
-		name = cl.Proto.Name
+		name = closureName(cl)
 	}
 	st.callStack = append(st.callStack, frame{name: name, what: what, chunk: cl.Proto.Chunk, line: line, cl: cl, extraargs: extra, env: cl.Env, transfer: transfer, transferCall: true, istail: istail})
 	defer func() {

@@ -458,19 +458,32 @@ func (st *State) execAssign(env *Env, x *AssignStmt) {
 
 func (st *State) nameClosure(lhs Expr, v Value) {
 	cl, ok := v.(*Closure)
-	if !ok || cl.Proto.Name != "" {
+	if !ok || cl.Name != "" {
 		return
 	}
 	switch l := lhs.(type) {
 	case *NameExpr:
-		cl.Proto.Name = l.Name
+		cl.Name = l.Name
 	case *IndexExpr:
 		if lit, ok := l.Key.(*LitExpr); ok {
 			if s, ok := lit.Val.(string); ok {
-				cl.Proto.Name = s
+				cl.Name = s
 			}
 		}
 	}
+}
+
+func closureName(cl *Closure) string {
+	if cl == nil {
+		return ""
+	}
+	if cl.Name != "" {
+		return cl.Name
+	}
+	if cl.Proto != nil {
+		return cl.Proto.Name
+	}
+	return ""
 }
 
 func (st *State) assignTo(env *Env, lhs Expr, v Value, ctx *blockCtx) {
